@@ -33,6 +33,11 @@ Without Nix: install Python 3, PySide6, mpv and yt-dlp, then run
   channel's video count and retries. Press Load to try again.
 - "Repeat when finished" (on by default) starts again from the oldest after
   the newest.
+- "Hide to tray" (or Ctrl+H) hides the window and keeps playing. Click the
+  tray icon to bring it back on the current workspace; middle-click pauses;
+  right-click for a menu. Closing the window quits.
+- "Theme" is System, Dark (default) or Light. System follows your desktop's
+  setting, and is light if none is set.
 - Double-click any video to jump to it.
 - Space: play/pause. Ctrl+Left / Ctrl+Right: previous / next.
 - "Output" lists your PipeWire devices. If the chosen one is unplugged, sound

@@ -16,12 +16,14 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, QProcess, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
+from PySide6.QtCore import QLockFile, QPointF, QProcess, Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QColor, QIcon, QKeySequence, QPainter, QPalette, QPixmap, QPolygonF, QShortcut,
+)
 from PySide6.QtNetwork import QLocalSocket, QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QListWidget, QMessageBox,
-    QPushButton, QSlider, QStyle, QVBoxLayout, QWidget,
+    QMenu, QPushButton, QSlider, QStyle, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 
@@ -85,6 +87,21 @@ def die_with_parent():
     ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
 
 
+def app_icon():
+    """A play triangle, drawn here so it does not depend on an icon theme."""
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor("#3b6ea8"))
+    painter.drawEllipse(2, 2, 60, 60)
+    painter.setBrush(QColor("#ffffff"))
+    painter.drawPolygon(QPolygonF([QPointF(24, 17), QPointF(24, 47), QPointF(49, 32)]))
+    painter.end()
+    return QIcon(pixmap)
+
+
 class SeekSlider(QSlider):
     """A click anywhere jumps there, instead of Qt's small page step."""
 
@@ -124,7 +141,12 @@ class Player(QWidget):
         self.known_at_load = set()
         self.network = QNetworkAccessManager(self)
 
+        self.tray = None
         self.build_ui()
+        self.apply_theme()
+        QApplication.styleHints().colorSchemeChanged.connect(
+            lambda _: self.apply_theme())
+        self.build_tray()
         self.start_mpv()
 
         self.saver = QTimer(self, interval=5000, timeout=self.save_state)
@@ -153,7 +175,10 @@ class Player(QWidget):
 
         self.title = QLabel(" ", wordWrap=True)
         self.title.setTextFormat(Qt.PlainText)
-        self.title.setStyleSheet("font-weight: bold")
+        # A font, not a style sheet: style sheets keep the old theme's colours.
+        font = self.title.font()
+        font.setBold(True)
+        self.title.setFont(font)
         self.title.setMinimumHeight(40)
 
         self.seek = SeekSlider(Qt.Horizontal)
@@ -186,6 +211,13 @@ class Player(QWidget):
         self.repeat.setChecked(self.state.get("repeat", True))
         self.repeat.toggled.connect(self.set_repeat)
 
+        self.theme_box = QComboBox()
+        for label, value in (("System", "system"), ("Dark", "dark"), ("Light", "light")):
+            self.theme_box.addItem(label, value)
+        self.theme_box.setCurrentIndex(
+            max(self.theme_box.findData(self.state.get("theme", "dark")), 0))
+        self.theme_box.activated.connect(self.choose_theme)
+
         layout = QVBoxLayout(self)
         layout.addLayout(row(self.channel_box, load, stretch=self.channel_box))
         layout.addWidget(self.status)
@@ -193,14 +225,65 @@ class Player(QWidget):
         layout.addWidget(self.title)
         layout.addLayout(row(self.seek, self.time, stretch=self.seek))
         layout.addLayout(row(oldest, previous, self.play_button, following))
-        layout.addWidget(self.repeat)
+        self.hide_button = QPushButton("Hide to tray", clicked=self.hide_to_tray)
+        layout.addLayout(row(self.repeat, QLabel("Theme"), self.theme_box,
+                             self.hide_button, stretch=self.repeat))
         layout.addLayout(row(QLabel("Output"), self.device_box, stretch=self.device_box))
         layout.addLayout(row(QLabel("Volume"), self.volume, self.loudness,
                              stretch=self.volume))
 
         QShortcut(QKeySequence(Qt.Key_Space), self, activated=self.toggle)
+        QShortcut(QKeySequence("Ctrl+H"), self, activated=self.hide_to_tray)
         QShortcut(QKeySequence("Ctrl+Right"), self, activated=lambda: self.step(1))
         QShortcut(QKeySequence("Ctrl+Left"), self, activated=lambda: self.step(-1))
+
+    def build_tray(self):
+        self.setWindowIcon(app_icon())
+        # Without a tray a hidden window could not be brought back.
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.hide_button.hide()
+            return
+        self.tray = QSystemTrayIcon(app_icon(), self)
+        menu = QMenu(self)
+        menu.addAction("Show or hide", self.toggle_window)
+        menu.addAction("Play or pause", self.toggle)
+        menu.addAction("Next", lambda: self.step(1))
+        menu.addAction("Previous", lambda: self.step(-1))
+        menu.addSeparator()
+        menu.addAction("Quit", self.close)
+        self.tray.setContextMenu(menu)
+        self.tray.setToolTip("TT Player")
+        self.tray.activated.connect(self.tray_clicked)
+        self.tray.show()
+
+    def tray_clicked(self, reason):
+        if reason == QSystemTrayIcon.Trigger:
+            self.toggle_window()
+        elif reason == QSystemTrayIcon.MiddleClick:
+            self.toggle()
+
+    def hide_to_tray(self):
+        if self.tray:
+            self.hide()
+
+    def toggle_window(self):
+        if self.isVisible() and self.isActiveWindow():
+            self.hide()
+            return
+        # Mapping it afresh puts it on the workspace you are looking at.
+        self.hide()
+        self.show()
+        self.activateWindow()
+
+    def apply_theme(self):
+        theme = self.theme_box.currentData()
+        dark = system_prefers_dark() if theme == "system" else theme == "dark"
+        QApplication.setPalette(dark_palette() if dark else light_palette())
+
+    def choose_theme(self):
+        self.state["theme"] = self.theme_box.currentData()
+        self.apply_theme()
+        self.save_state()
 
     def refill_list(self):
         self.list.clear()
@@ -220,6 +303,8 @@ class Player(QWidget):
         video = self.videos[index]
         title = " ".join((video.get("title") or "(no title)").split())
         self.title.setText(f"{index + 1} of {len(self.videos)}: {title}")
+        if self.tray:
+            self.tray.setToolTip(f"TT Player: {title[:100]}")
 
     # ---- channel listing -------------------------------------------------
 
@@ -687,21 +772,48 @@ class Player(QWidget):
         except subprocess.TimeoutExpired:
             self.process.kill()
         self.socket_path.unlink(missing_ok=True)
+        if self.tray:
+            self.tray.hide()
         event.accept()
+        # Closing while hidden would otherwise leave the program running.
+        QApplication.quit()
 
 
-def dark_palette():
+def make_palette(window, base, text, button, placeholder):
     palette = QPalette()
     for role, color in {
-        QPalette.Window: "#202124", QPalette.WindowText: "#e8eaed",
-        QPalette.Base: "#17181a", QPalette.Text: "#e8eaed",
-        QPalette.Button: "#303134", QPalette.ButtonText: "#e8eaed",
+        QPalette.Window: window, QPalette.WindowText: text,
+        QPalette.Base: base, QPalette.Text: text,
+        QPalette.Button: button, QPalette.ButtonText: text,
         QPalette.Highlight: "#3b6ea8", QPalette.HighlightedText: "#ffffff",
-        QPalette.PlaceholderText: "#8a8d91", QPalette.ToolTipBase: "#303134",
-        QPalette.ToolTipText: "#e8eaed",
+        QPalette.PlaceholderText: placeholder, QPalette.ToolTipBase: button,
+        QPalette.ToolTipText: text,
     }.items():
         palette.setColor(role, QColor(color))
     return palette
+
+
+def dark_palette():
+    return make_palette("#202124", "#17181a", "#e8eaed", "#303134", "#8a8d91")
+
+
+def light_palette():
+    return make_palette("#f1f3f4", "#ffffff", "#202124", "#e3e5e8", "#6b6e72")
+
+
+def system_prefers_dark():
+    """What the desktop asks for. Light when nothing says either way."""
+    scheme = QApplication.styleHints().colorScheme()
+    if scheme != Qt.ColorScheme.Unknown:
+        return scheme == Qt.ColorScheme.Dark
+    # Bare window managers give Qt no answer, so try the GNOME-style setting.
+    try:
+        value = subprocess.run(
+            ["dconf", "read", "/org/gnome/desktop/interface/color-scheme"],
+            capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "prefer-dark" in value
 
 
 def main():
@@ -709,7 +821,6 @@ def main():
     app.setApplicationName("ttplayer")
     app.setDesktopFileName("ttplayer")
     app.setStyle("Fusion")
-    app.setPalette(dark_palette())
 
     missing = [tool for tool in ("mpv", "yt-dlp") if not shutil.which(tool)]
     if missing:
