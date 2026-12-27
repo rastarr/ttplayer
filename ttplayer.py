@@ -16,11 +16,11 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, QProcess, Qt, QTimer
+from PySide6.QtCore import QLockFile, QProcess, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
-from PySide6.QtNetwork import QLocalSocket
+from PySide6.QtNetwork import QLocalSocket, QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QHBoxLayout, QLabel, QListWidget, QMessageBox,
+    QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QListWidget, QMessageBox,
     QPushButton, QSlider, QStyle, QVBoxLayout, QWidget,
 )
 
@@ -36,6 +36,12 @@ RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or CACHE)
 
 PREFETCH = 2        # tracks downloaded ahead of the current one
 MAX_FAILURES = 5    # consecutive failures before playback stops
+LIST_PASSES = 3     # attempts at a channel list that comes back short
+COMPLETE = 0.95     # some posts in TikTok's own count are never listed
+# TikTok's files vary widely in level and many are very quiet.
+LOUDNESS = "lavfi=[loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000]"
+USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
 # TikTok's "audio" format is often only the background music, so take the sound
 # from the video file. "ba" covers posts that only offer audio.
 FORMAT = ("b[format_id!=audio][format_id!=download][acodec!=none]"
@@ -105,6 +111,7 @@ class Player(QWidget):
         self.paused = False
         self.stopped = True       # not trying to play anything
         self.failures = 0
+        self.played_any = False   # something finished since the last restart
         self.streak_start = None  # first video of the current run of failures
         self.failed = {}          # video id -> error text
         self.listing = None       # QProcess
@@ -112,6 +119,10 @@ class Player(QWidget):
         self.list_buffer = b""
         self.download = None      # (video id, QProcess)
         self.devices = []
+        self.expected = None      # TikTok's own video count for the channel
+        self.passes = 0
+        self.known_at_load = set()
+        self.network = QNetworkAccessManager(self)
 
         self.build_ui()
         self.start_mpv()
@@ -167,6 +178,14 @@ class Player(QWidget):
                 box.addWidget(widget, 1 if widget is stretch else 0)
             return box
 
+        self.loudness = QCheckBox("Boost quiet videos")
+        self.loudness.setChecked(self.state.get("loudness", True))
+        self.loudness.toggled.connect(self.set_loudness)
+
+        self.repeat = QCheckBox("Repeat when finished")
+        self.repeat.setChecked(self.state.get("repeat", True))
+        self.repeat.toggled.connect(self.set_repeat)
+
         layout = QVBoxLayout(self)
         layout.addLayout(row(self.channel_box, load, stretch=self.channel_box))
         layout.addWidget(self.status)
@@ -174,8 +193,10 @@ class Player(QWidget):
         layout.addWidget(self.title)
         layout.addLayout(row(self.seek, self.time, stretch=self.seek))
         layout.addLayout(row(oldest, previous, self.play_button, following))
+        layout.addWidget(self.repeat)
         layout.addLayout(row(QLabel("Output"), self.device_box, stretch=self.device_box))
-        layout.addLayout(row(QLabel("Volume"), self.volume, stretch=self.volume))
+        layout.addLayout(row(QLabel("Volume"), self.volume, self.loudness,
+                             stretch=self.volume))
 
         QShortcut(QKeySequence(Qt.Key_Space), self, activated=self.toggle)
         QShortcut(QKeySequence("Ctrl+Right"), self, activated=lambda: self.step(1))
@@ -215,6 +236,7 @@ class Player(QWidget):
         self.stop_download()
         self.halt()
         self.channel, self.failed, self.failures = name, {}, 0
+        self.played_any = False
 
         cached = read_json(DATA / f"{name}.json", [])
         self.videos = sorted(cached, key=sort_key)
@@ -224,14 +246,41 @@ class Player(QWidget):
         if self.videos:
             self.resume()
 
-        self.listed, self.list_buffer = {}, b""
-        self.status.setText(f"@{name}: checking for videos...")
+        self.refresh()
+
+    def refresh(self):
+        """Fetch the channel's list again without interrupting playback."""
+        self.expected, self.passes = None, 0
+        self.known_at_load = {v["id"] for v in self.videos}
+        self.listed = {}
+        self.status.setText(f"@{self.channel}: checking for videos...")
+        self.fetch_count(self.channel)
+        self.start_listing()
+
+    def fetch_count(self, name):
+        """Ask the profile page how many videos there are, if it will say."""
+        request = QNetworkRequest(QUrl(f"https://www.tiktok.com/@{name}"))
+        request.setHeader(QNetworkRequest.UserAgentHeader, USER_AGENT)
+        request.setTransferTimeout(20_000)
+        reply = self.network.get(request)
+
+        def done():
+            match = re.search(rb'"videoCount":"?(\d+)', bytes(reply.readAll()))
+            if match and name == self.channel:
+                self.expected = int(match.group(1))
+            reply.deleteLater()
+
+        reply.finished.connect(done)
+
+    def start_listing(self):
+        self.passes += 1
+        self.list_buffer = b""
         proc = self.listing = QProcess(self)
         proc.readyReadStandardOutput.connect(self.read_listing)
         proc.finished.connect(lambda code, _: self.listing_done(proc, code))
         proc.errorOccurred.connect(lambda error: self.process_error(proc, error))
         proc.start("yt-dlp", ["--flat-playlist", "--lazy-playlist", "-j",
-                              f"https://www.tiktok.com/@{name}"])
+                              f"https://www.tiktok.com/@{self.channel}"])
 
     def read_listing(self):
         if not self.listing:
@@ -270,6 +319,14 @@ class Player(QWidget):
         # Merge, so a cut-off listing never drops videos we already know.
         merged = {v["id"]: v for v in self.videos}
         merged.update(self.listed)
+        # TikTok sometimes ends a list early without reporting any error.
+        short = bool(self.expected) and len(merged) < self.expected * COMPLETE
+        if (short or code != 0) and self.passes < LIST_PASSES:
+            of = f" of {self.expected}" if self.expected else ""
+            self.status.setText(
+                f"@{self.channel}: only {len(merged)}{of} videos so far, trying again...")
+            self.start_listing()
+            return
         had_videos = bool(self.videos)
         self.videos = sorted(merged.values(), key=sort_key)
         write_json(DATA / f"{self.channel}.json", self.videos)
@@ -280,8 +337,16 @@ class Player(QWidget):
         self.channel_box.addItems(["@" + c for c in self.state["history"]])
         self.refill_list()
 
-        note = "" if code == 0 else " (the list may be incomplete, reload to retry)"
-        self.status.setText(f"@{self.channel}: {len(self.videos)} videos{note}.")
+        note = ""
+        if short or code != 0:
+            of = f" of {self.expected}" if self.expected else ""
+            note = f"{of} (the list is incomplete, press Load to retry)"
+        oldest_known = min((sort_key(v) for v in self.videos
+                            if v["id"] in self.known_at_load), default=None)
+        older = sum(1 for v in self.videos if oldest_known and sort_key(v) < oldest_known)
+        found = f" Found {older} older ones: press Start from oldest." if older else ""
+        self.status.setText(
+            f"@{self.channel}: {len(self.videos)} videos{note}.{found}")
         if not had_videos:
             self.resume()
         else:
@@ -364,6 +429,12 @@ class Player(QWidget):
             return
         if index + 1 < len(self.videos):
             self.play(index + 1)
+        elif self.repeat.isChecked() and self.played_any:
+            # Requiring that something played stops an endless loop of skips.
+            self.played_any = False
+            if not self.listing:
+                self.refresh()  # pick up new uploads for this round
+            self.play(0)
         else:
             self.halt()
             self.resume_at = 0
@@ -481,7 +552,8 @@ class Player(QWidget):
         self.process = subprocess.Popen(
             ["mpv", "--no-config", "--idle=yes", "--no-video", "--no-terminal",
              "--audio-display=no", "--audio-client-name=TT Player",
-             f"--volume={self.volume.value()}", f"--input-ipc-server={path}"],
+             f"--volume={self.volume.value()}", f"--input-ipc-server={path}",
+             f"--af={LOUDNESS if self.loudness.isChecked() else ''}"],
             preexec_fn=die_with_parent)
 
         self.buffer = b""
@@ -536,6 +608,7 @@ class Player(QWidget):
             reason = message.get("reason")
             if reason == "eof":
                 self.failures = 0
+                self.played_any = True
                 self.loaded = None
                 self.advance()
             elif reason == "error":
@@ -583,6 +656,14 @@ class Player(QWidget):
     def set_volume(self, value):
         self.state["volume"] = value
         self.mpv("set_property", "volume", value)
+
+    def set_loudness(self, on):
+        self.state["loudness"] = on
+        self.mpv("set_property", "af", LOUDNESS if on else "")
+
+    def set_repeat(self, on):
+        self.state["repeat"] = on
+        self.save_state()
 
     # ---- state -----------------------------------------------------------
 

@@ -28,6 +28,11 @@ Without Nix: install Python 3, PySide6, mpv and yt-dlp, then run
 - Posts with no playable sound (such as some photo posts) are skipped.
 - After 5 videos in a row fail, it stops and stays at the first of them.
 - It remembers where you were in each channel. "Start from oldest" resets.
+- "Boost quiet videos" raises and evens out the volume. It is on by default.
+- TikTok sometimes returns only part of a channel. The player checks the
+  channel's video count and retries. Press Load to try again.
+- "Repeat when finished" (on by default) starts again from the oldest after
+  the newest.
 - Double-click any video to jump to it.
 - Space: play/pause. Ctrl+Left / Ctrl+Right: previous / next.
 - "Output" lists your PipeWire devices. If the chosen one is unplugged, sound
